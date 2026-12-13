@@ -72,15 +72,17 @@ router.message.filter(F.chat.type == "private")
 BOT_USERNAME = ""
 
 BTN_NEW, BTN_MY, BTN_RULES = "➕ Создать лот", "📋 Мои лоты", "📜 Правила"
+BTN_SEARCH = "🔍 Поиск"
 MENU = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text=BTN_NEW), KeyboardButton(text=BTN_MY)],
-              [KeyboardButton(text=BTN_RULES)]],
+              [KeyboardButton(text=BTN_SEARCH), KeyboardButton(text=BTN_RULES)]],
     resize_keyboard=True,
 )
 
 RULES = (
     "📜 <b>Правила аукциона</b>\n\n"
-    "1. Бот проводит торги, но не принимает оплату и не гарантирует сделку.\n"
+    "1. Бот проводит торги и продажи по фиксированной цене, но не принимает оплату "
+    "и не гарантирует сделку.\n"
     "2. Продавец обязан подтвердить владение каналом или ботом.\n"
     f"3. После торгов победитель и продавец получают контакты друг друга и в течение "
     f"{CONTACT_HOURS} часов выходят на связь.\n"
@@ -89,6 +91,19 @@ RULES = (
     "6. Накрутка подписчиков, фейковые ставки и запрещённый контент недопустимы.\n"
     f"7. Ставка в последние {SNIPE_MIN} мин. продлевает торги на {SNIPE_MIN} мин."
 )
+
+
+CATEGORIES = [
+    "Новости и СМИ", "Юмор и развлечения", "Крипта и финансы", "Бизнес и маркетинг",
+    "Технологии и IT", "Игры", "Кино, музыка и блогеры", "Образование", "Спорт",
+    "Авто и техника", "Путешествия", "Красота, мода и здоровье", "Еда и рецепты",
+    "Региональные", "Другое",
+]
+PAGE = 5  # результатов поиска на страницу
+
+
+def tag(text: str) -> str:
+    return "#" + re.sub(r"\W+", "_", text, flags=re.UNICODE).strip("_")
 
 
 # ---------------------------------------------------------------- утилиты
@@ -100,7 +115,9 @@ def money(n: int) -> str:
     return f"{int(n):,}".replace(",", " ") + f" {CURRENCY}"
 
 
-def fmt_time(ts: int) -> str:
+def fmt_time(ts) -> str:
+    if not ts:
+        return "—"
     return datetime.fromtimestamp(ts, TZ).strftime("%d.%m %H:%M") + f" {TZ_LABEL}"
 
 
@@ -148,16 +165,22 @@ def username_of(user_id) -> str:
 
 # ---------------------------------------------------------------- тексты лота
 def lot_text(l) -> str:
+    fixed = l["mode"] == "fixed"
     kind = "Канал" if l["kind"] == "channel" else "Бот"
     aud = "Подписчики" if l["kind"] == "channel" else "Пользователи"
-    lines = [f"🔨 <b>ЛОТ №{l['id']} | {kind} «{esc(l['title'])}»</b>", "",
+    head = "🏷 <b>ПРОДАЖА" if fixed else "🔨 <b>ЛОТ"
+    lines = [f"{head} №{l['id']} | {kind} «{esc(l['title'])}»</b>", "",
              f"📌 Тематика: {esc(l['topic'])}",
              f"👥 {aud}: {esc(l['audience'])}" + (f" | {esc(l['extra'])}" if l["extra"] else "")]
     if l["verified"]:
         lines.append("✅ Владение подтверждено")
     lines += [f"🔗 {esc(l['ref'])}", "", f"📝 {esc(l['description'])}", "", "━━━━━━━━━━"]
     st = l["status"]
-    if st == "active":
+    if st == "active" and fixed:
+        lines += [f"💰 Цена: <b>{money(l['start_price'])}</b>",
+                  f"⏰ Объявление действует до: {fmt_time(l['end_time'])}",
+                  "Нажмите «Купить»: бот передаст вам контакт продавца."]
+    elif st == "active":
         if l["bids_count"] == 0:
             lines.append(f"💰 Старт: <b>{money(l['start_price'])}</b>")
         else:
@@ -166,21 +189,33 @@ def lot_text(l) -> str:
         lines += [f"📈 Шаг: {money(l['step'])}",
                   f"⏰ Окончание: {fmt_time(l['end_time'])}",
                   f"Ставка в последние {SNIPE_MIN} мин. продлевает торги на {SNIPE_MIN} мин."]
+    elif st == "sold" and fixed:
+        lines += [f"✅ <b>Продано</b> за {money(l['final_price'])}",
+                  f"Покупатель и продавец получили контакты. На связь {CONTACT_HOURS} ч."]
     elif st == "sold":
         lines += ["✅ <b>Торги завершены</b>", f"Финальная ставка: <b>{money(l['final_price'])}</b> "
                   f"(ставок: {l['bids_count']})",
                   f"Победитель и продавец получили контакты. На связь {CONTACT_HOURS} ч."]
     elif st == "no_bids":
-        lines.append("⏹ <b>Торги завершены без ставок</b>")
+        lines.append("⏹ <b>Объявление закрыто: покупателя не нашлось</b>" if fixed
+                     else "⏹ <b>Торги завершены без ставок</b>")
     elif st == "cancelled":
-        lines.append("🚫 <b>Лот снят с торгов</b>")
+        lines.append("🚫 <b>Лот снят с продажи</b>")
+    elif fixed:
+        lines += [f"💰 Цена: {money(l['start_price'])}",
+                  f"⏰ Объявление действует {max(1, l['duration_h'] // 24)} дн. после публикации"]
     else:
         lines += [f"💰 Старт: {money(l['start_price'])} | Шаг: {money(l['step'])}",
                   f"⏰ Торги идут {l['duration_h']} ч. после публикации"]
+    lines += ["", f"{tag('канал' if l['kind'] == 'channel' else 'бот')} {tag(l['topic'])} "
+                  f"{tag('продажа' if fixed else 'аукцион')}"]
     return "\n".join(lines)
 
 
-def bid_kb(l) -> InlineKeyboardMarkup:
+def lot_kb(l) -> InlineKeyboardMarkup:
+    if l["mode"] == "fixed":
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text=f"🛒 Купить за {money(l['start_price'])}", callback_data=f"buy:{l['id']}")]])
     nxt = db.next_bid_amount(l)
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=f"🔨 Ставка {money(nxt)}", callback_data=f"bid:{l['id']}")]])
@@ -194,7 +229,7 @@ async def refresh_post(lot_id: int):
     if not lot or not lot["channel_msg_id"]:
         return
     text = lot_text(lot)
-    kb = bid_kb(lot) if lot["status"] == "active" else EMPTY_KB
+    kb = lot_kb(lot) if lot["status"] == "active" else EMPTY_KB
     try:
         if lot["photo_id"]:
             await bot.edit_message_caption(chat_id=CHANNEL, message_id=lot["channel_msg_id"],
@@ -216,7 +251,7 @@ async def publish_lot(lot_id: int):
     db.update_lot(lot_id, status="active", start_time=now,
                   end_time=now + lot["duration_h"] * 3600, current_price=lot["start_price"])
     lot = db.get_lot(lot_id)
-    text, kb = lot_text(lot), bid_kb(lot)
+    text, kb = lot_text(lot), lot_kb(lot)
     if lot["photo_id"]:
         msg = await bot.send_photo(CHANNEL, lot["photo_id"], caption=text[:1024], reply_markup=kb)
     else:
@@ -234,12 +269,24 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
     await state.clear()
     u = m.from_user
     db.upsert_user(u.id, u.username, u.first_name, int(time.time()))
-    if command.args and command.args.startswith("bid_"):
+    args = command.args or ""
+    if args.startswith("buy_") and args[4:].isdigit():
+        lot = db.get_lot(int(args[4:]))
+        if lot and lot["status"] == "active" and lot["mode"] == "fixed":
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                text="✅ Подтвердить покупку", callback_data=f"buyok:{lot['id']}")]])
+            await m.answer("Проверьте лот и подтвердите покупку.", reply_markup=MENU)
+            await m.answer(lot_text(lot) + "\n\nПосле подтверждения бот передаст вам контакт "
+                           "продавца. Оплата и передача проходят между вами напрямую.", reply_markup=kb)
+        else:
+            await m.answer("Это объявление уже недоступно.", reply_markup=MENU)
+        return
+    if args.startswith("bid_"):
         text = "✅ Готово! Теперь вернитесь в канал и ещё раз нажмите кнопку ставки."
     else:
-        text = ("👋 Это бот аукциона каналов и ботов Telegram.\n"
-                f"Торги проходят в @{CHANNEL_NAME}.\n\n"
-                "Здесь можно выставить свой лот. Ставки делаются кнопкой под лотом в канале.")
+        text = ("👋 Это бот аукциона и продажи каналов и ботов Telegram.\n"
+                f"Лоты публикуются в @{CHANNEL_NAME}.\n\n"
+                "🔍 «Поиск» подберёт лоты по тематике, «➕ Создать лот» выставит ваш.")
     if not u.username:
         text += ("\n\n⚠️ У вас не задан юзернейм. Он нужен, чтобы вторая сторона сделки могла "
                  "с вами связаться. Задайте его в настройках Telegram.")
@@ -272,7 +319,7 @@ async def my_lots(m: Message):
     for l in lots:
         link = f" — <a href=\"{post_link(l)}\">пост</a>" if l["channel_msg_id"] else ""
         price = l["current_price"] if l["bids_count"] else l["start_price"]
-        lines.append(f"№{l['id']} «{esc(l['title'])}» | {STATUS_RU.get(l['status'], l['status'])} "
+        lines.append(f"{'🏷' if l['mode'] == 'fixed' else '🔨'} №{l['id']} «{esc(l['title'])}» | {STATUS_RU.get(l['status'], l['status'])} "
                      f"| {money(price)}{link}")
     await m.answer("\n".join(lines))
 
@@ -281,12 +328,13 @@ async def my_lots(m: Message):
 class Form(StatesGroup):
     ref = State()
     title = State()
-    topic = State()
+    category = State()
     audience = State()
     extra = State()
     description = State()
     price = State()
     step = State()
+    duration = State()
     photo = State()
 
 
@@ -303,7 +351,7 @@ async def new_lot(m: Message, state: FSMContext):
         await m.answer("Задайте юзернейм в настройках Telegram: он нужен для связи с покупателем.")
         return
     if db.count_open_lots(u.id) >= MAX_OPEN_LOTS:
-        await m.answer(f"У вас уже {MAX_OPEN_LOTS} активных лота(ов). Дождитесь завершения торгов.")
+        await m.answer(f"У вас уже {MAX_OPEN_LOTS} активных лота(ов). Дождитесь завершения.")
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="📢 Канал", callback_data="kind:channel"),
@@ -313,10 +361,25 @@ async def new_lot(m: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("kind:"))
 async def pick_kind(cb: CallbackQuery, state: FSMContext):
-    kind = cb.data.split(":")[1]
-    await state.update_data(kind=kind)
+    await state.update_data(kind=cb.data.split(":")[1])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔨 Аукцион", callback_data="mode:auction"),
+        InlineKeyboardButton(text="🏷 Продажа по цене", callback_data="mode:fixed")]])
+    await cb.message.answer(
+        "Как продаём?\n🔨 Аукцион: цена растёт ставками.\n"
+        "🏷 Продажа по цене: первый, кто подтвердит покупку, получает ваш контакт.", reply_markup=kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("mode:"))
+async def pick_mode(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if "kind" not in data:
+        await cb.answer("Начните заново: нажмите «Создать лот»", show_alert=True)
+        return
+    await state.update_data(mode=cb.data.split(":")[1])
     await state.set_state(Form.ref)
-    what = "канала" if kind == "channel" else "бота"
+    what = "канала" if data["kind"] == "channel" else "бота"
     await cb.message.answer(f"Пришлите юзернейм {what}, например @example (только публичный).")
     await cb.answer()
 
@@ -345,20 +408,45 @@ async def form_ref(m: Message, state: FSMContext):
     await m.answer("Название лота (как будет в заголовке):")
 
 
+def category_kb(prefix: str, counts=None) -> InlineKeyboardMarkup:
+    rows, row = [], []
+    for i, name in enumerate(CATEGORIES):
+        n = (counts or {}).get(name)
+        if counts is not None and not n:
+            continue
+        label = f"{name} ({n})" if counts is not None else name
+        row.append(InlineKeyboardButton(text=label, callback_data=prefix(i)))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @router.message(Form.title, F.text)
 async def form_title(m: Message, state: FSMContext):
     await state.update_data(title=m.text.strip()[:80])
-    await state.set_state(Form.topic)
-    await m.answer("Тематика (например: крипта, юмор, новости города):")
+    await state.set_state(Form.category)
+    await m.answer("Выберите тематику (по ней покупатели будут искать ваш лот):",
+                   reply_markup=category_kb(lambda i: f"cat:{i}"))
 
 
-@router.message(Form.topic, F.text)
-async def form_topic(m: Message, state: FSMContext):
-    await state.update_data(topic=m.text.strip()[:60])
+@router.callback_query(F.data.startswith("cat:"))
+async def pick_category(cb: CallbackQuery, state: FSMContext):
+    if await state.get_state() != Form.category.state:
+        await cb.answer()
+        return
+    idx = int(cb.data.split(":")[1])
+    if not 0 <= idx < len(CATEGORIES):
+        await cb.answer()
+        return
+    await state.update_data(topic=CATEGORIES[idx])
     data = await state.get_data()
     await state.set_state(Form.audience)
-    await m.answer("Сколько подписчиков?" if data["kind"] == "channel"
-                   else "Сколько пользователей у бота?")
+    await cb.message.answer("Сколько подписчиков?" if data["kind"] == "channel"
+                            else "Сколько пользователей у бота?")
+    await cb.answer()
 
 
 @router.message(Form.audience, F.text)
@@ -384,7 +472,9 @@ async def form_extra(m: Message, state: FSMContext):
 async def form_desc(m: Message, state: FSMContext):
     await state.update_data(description=m.text.strip()[:400])
     await state.set_state(Form.price)
-    await m.answer(f"Стартовая цена в {CURRENCY} (число):")
+    data = await state.get_data()
+    await m.answer(f"Цена в {CURRENCY} (число):" if data["mode"] == "fixed"
+                   else f"Стартовая цена в {CURRENCY} (число):")
 
 
 @router.message(Form.price, F.text)
@@ -394,8 +484,16 @@ async def form_price(m: Message, state: FSMContext):
         await m.answer("Нужно целое число больше нуля.")
         return
     await state.update_data(start_price=n)
-    await state.set_state(Form.step)
-    await m.answer(f"Шаг ставки в {CURRENCY} (число):")
+    data = await state.get_data()
+    if data["mode"] == "fixed":
+        await state.update_data(step=0)
+        await state.set_state(Form.duration)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=f"{d} дн", callback_data=f"dur:{d * 24}") for d in (7, 14, 30)]])
+        await m.answer("Сколько дней держать объявление?", reply_markup=kb)
+    else:
+        await state.set_state(Form.step)
+        await m.answer(f"Шаг ставки в {CURRENCY} (число):")
 
 
 @router.message(Form.step, F.text)
@@ -405,6 +503,7 @@ async def form_step(m: Message, state: FSMContext):
         await m.answer("Нужно целое число больше нуля.")
         return
     await state.update_data(step=n)
+    await state.set_state(Form.duration)
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text=f"{h} ч", callback_data=f"dur:{h}") for h in (6, 12, 24, 48, 72)]])
     await m.answer("Длительность торгов:", reply_markup=kb)
@@ -412,7 +511,7 @@ async def form_step(m: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("dur:"))
 async def pick_duration(cb: CallbackQuery, state: FSMContext):
-    if await state.get_state() != Form.step.state:
+    if await state.get_state() != Form.duration.state:
         await cb.answer()
         return
     await state.update_data(duration_h=int(cb.data.split(":")[1]))
@@ -428,7 +527,7 @@ async def finish_form(m: Message, state: FSMContext, photo_id):
         int(time.time()), seller_id=m.from_user.id, kind=d["kind"], ref=d["ref"],
         title=d["title"], topic=d["topic"], audience=d["audience"], extra=d.get("extra"),
         description=d["description"], start_price=d["start_price"], step=d["step"],
-        duration_h=d["duration_h"], photo_id=photo_id,
+        duration_h=d["duration_h"], photo_id=photo_id, mode=d["mode"],
         verify_code="AUC-" + secrets.token_hex(3).upper())
     await state.clear()
     lot = db.get_lot(lot_id)
@@ -584,40 +683,54 @@ async def place_bid(cb: CallbackQuery):
 
 
 # ---------------------------------------------------------------- завершение торгов
+async def announce_sold(lot):
+    """Итоговый пост в канале и личные сообщения сторонам (аукцион или продажа по цене)."""
+    link = post_link(lot)
+    fixed = lot["mode"] == "fixed"
+    if fixed:
+        public = (f"✅ <b>ПРОДАЖА №{lot['id']} завершена</b>\n«{esc(lot['title'])}» продан за "
+                  f"<b>{money(lot['final_price'])}</b>\n"
+                  f"Покупатель и продавец получили контакты. На связь {CONTACT_HOURS} ч.\n{link}")
+        won = f"✅ Вы оформили покупку лота №{lot['id']} («{esc(lot['title'])}») за {money(lot['final_price'])}."
+        sold = (f"✅ Покупатель по лоту №{lot['id']}: {username_of(lot['winner_id'])}, "
+                f"цена {money(lot['final_price'])}.")
+    else:
+        public = (f"✅ <b>ЛОТ №{lot['id']} завершён</b>\n«{esc(lot['title'])}» продан за "
+                  f"<b>{money(lot['final_price'])}</b>\nСтавок: {lot['bids_count']} | "
+                  f"Участников: {db.count_bidders(lot['id'])}\n"
+                  f"Победитель и продавец получили контакты. На связь {CONTACT_HOURS} ч.\n{link}")
+        won = (f"🏆 Вы выиграли лот №{lot['id']} («{esc(lot['title'])}») со ставкой "
+               f"{money(lot['final_price'])}.")
+        sold = (f"✅ Торги по лоту №{lot['id']} завершены. Победитель: {username_of(lot['winner_id'])}, "
+                f"ставка {money(lot['final_price'])}.")
+    await bot.send_message(CHANNEL, public + "\n\nХотите выставить свой лот? Бот: "
+                           f"https://t.me/{BOT_USERNAME}")
+    winner, seller = lot["winner_id"], lot["seller_id"]
+    ok = await safe_send(
+        winner, f"{won}\nКонтакт продавца: {username_of(seller)}\n"
+        f"На связь {CONTACT_HOURS} ч., лучше напишите первым.\n"
+        "Мы не участвуем в оплате и передаче. Для крупной суммы используйте проверенного гаранта.")
+    await safe_send(
+        seller, f"{sold}\nСвяжитесь с ним в течение {CONTACT_HOURS} ч.\n"
+        "Передавайте права на канал или бота только после получения оплаты или через гаранта.")
+    if not ok:
+        await notify_admins(f"⚠️ Покупатель лота №{lot['id']} ({username_of(winner)}) недоступен "
+                            "для бота, свяжитесь с ним вручную.")
+
+
 async def finish_lot(lot):
     lot = db.close_lot(lot["id"], int(time.time()), CONTACT_HOURS * 3600)
     if not lot:
         return
     await refresh_post(lot["id"])
-    link = post_link(lot)
     if lot["status"] == "no_bids":
-        await bot.send_message(CHANNEL, f"⏹ <b>ЛОТ №{lot['id']} завершён без ставок.</b>\n{link}")
-        await safe_send(lot["seller_id"], f"Торги по лоту №{lot['id']} завершились без ставок. "
+        what = "Объявление" if lot["mode"] == "fixed" else "Лот"
+        reason = "без покупателя" if lot["mode"] == "fixed" else "без ставок"
+        await bot.send_message(CHANNEL, f"⏹ <b>{what} №{lot['id']} закрыт {reason}.</b>\n{post_link(lot)}")
+        await safe_send(lot["seller_id"], f"{what} №{lot['id']} завершилось {reason}. "
                         "Можно выставить лот заново.")
         return
-    await bot.send_message(
-        CHANNEL,
-        f"✅ <b>ЛОТ №{lot['id']} завершён</b>\n«{esc(lot['title'])}» продан за "
-        f"<b>{money(lot['final_price'])}</b>\nСтавок: {lot['bids_count']} | "
-        f"Участников: {db.count_bidders(lot['id'])}\n"
-        f"Победитель и продавец получили контакты. На связь {CONTACT_HOURS} ч.\n{link}\n\n"
-        "Хотите выставить свой лот? Бот: "
-        f"https://t.me/{BOT_USERNAME}")
-    winner, seller = lot["winner_id"], lot["seller_id"]
-    ok = await safe_send(
-        winner,
-        f"🏆 Вы выиграли лот №{lot['id']} («{esc(lot['title'])}») со ставкой "
-        f"{money(lot['final_price'])}.\nКонтакт продавца: {username_of(seller)}\n"
-        f"На связь {CONTACT_HOURS} ч., лучше напишите первым.\n"
-        "Мы не участвуем в оплате и передаче. Для крупной суммы используйте проверенного гаранта.")
-    await safe_send(
-        seller,
-        f"✅ Торги по лоту №{lot['id']} завершены. Победитель: {username_of(winner)}, "
-        f"ставка {money(lot['final_price'])}.\nСвяжитесь с ним в течение {CONTACT_HOURS} ч.\n"
-        "Передавайте права на канал или бота только после получения оплаты или через гаранта.")
-    if not ok:
-        await notify_admins(f"⚠️ Победитель лота №{lot['id']} ({username_of(winner)}) недоступен "
-                            "для бота, свяжитесь с ним вручную.")
+    await announce_sold(lot)
 
 
 async def send_followup(lot):
@@ -676,6 +789,135 @@ async def background():
         await asyncio.sleep(10)
 
 
+# ---------------------------------------------------------------- покупка по цене
+@router.callback_query(F.data.startswith("buy:"))
+async def buy_click(cb: CallbackQuery):
+    lot_id = int(cb.data.split(":")[1])
+    if not cb.from_user.username:
+        await cb.answer("Задайте юзернейм в настройках Telegram, иначе продавец не сможет с вами "
+                        "связаться.", show_alert=True)
+        return
+    await cb.answer(url=f"https://t.me/{BOT_USERNAME}?start=buy_{lot_id}")
+
+
+@router.callback_query(F.data.startswith("buyok:"))
+async def buy_confirm(cb: CallbackQuery):
+    lot_id = int(cb.data.split(":")[1])
+    u = cb.from_user
+    db.upsert_user(u.id, u.username, u.first_name, int(time.time()))
+    if not u.username:
+        await cb.answer("Задайте юзернейм в настройках Telegram.", show_alert=True)
+        return
+    if db.get_user(u.id)["banned"]:
+        await cb.answer("Вам недоступны покупки.", show_alert=True)
+        return
+    res = db.buy_now(lot_id, u.id, int(time.time()), CONTACT_HOURS * 3600)
+    if res["status"] == "closed":
+        await cb.answer("Объявление уже недоступно: возможно, лот купил кто-то другой.", show_alert=True)
+    elif res["status"] == "own":
+        await cb.answer("Нельзя купить свой лот.", show_alert=True)
+    else:
+        await cb.answer("✅ Покупка оформлена", show_alert=True)
+        await cb.message.edit_text("✅ Покупка оформлена. Контакт продавца пришлём отдельным сообщением.")
+        await refresh_post(lot_id)
+        await announce_sold(db.get_lot(lot_id))
+
+
+# ---------------------------------------------------------------- поиск по тематикам
+def category_menu():
+    counts = db.topic_counts()
+    total = sum(counts.values())
+    if total == 0:
+        return "Пока нет активных лотов. Загляните позже или подпишитесь на канал.", None
+    kb = category_kb(lambda i: f"s:{i}:a:a:0", counts)
+    kb.inline_keyboard.insert(0, [InlineKeyboardButton(
+        text=f"📚 Все лоты ({total})", callback_data="s:a:a:a:0")])
+    return "🔍 <b>Поиск лотов</b>\nВыберите тематику:", kb
+
+
+@router.message(F.text == BTN_SEARCH)
+async def search_start(m: Message, state: FSMContext):
+    await state.clear()
+    text, kb = category_menu()
+    await m.answer(text, reply_markup=kb)
+
+
+def search_view(ci: str, kind: str, mode: str, page: int):
+    topic = None if ci == "a" else CATEGORIES[int(ci)]
+    rows, total = db.search_lots(topic, {"a": None, "c": "channel", "b": "bot"}[kind],
+                                 {"a": None, "u": "auction", "f": "fixed"}[mode],
+                                 PAGE, max(page, 0) * PAGE)
+    pages = max(1, (total + PAGE - 1) // PAGE)
+    if page >= pages:
+        return search_view(ci, kind, mode, pages - 1)
+    lines = [f"🔍 <b>Поиск:</b> {esc(topic or 'все тематики')}", f"Найдено: {total}", ""]
+    for l in rows:
+        price = l["current_price"] if l["bids_count"] else l["start_price"]
+        lines.append(f"{'🏷' if l['mode'] == 'fixed' else '🔨'}{'📢' if l['kind'] == 'channel' else '🤖'} "
+                     f"<b>«{esc(l['title'])}»</b> · {esc(l['topic'])}\n"
+                     f"   👥 {esc(l['audience'])} · {money(price)} · до {fmt_time(l['end_time'])}\n"
+                     f"   <a href=\"{post_link(l)}\">Открыть лот №{l['id']}</a>")
+    if not rows:
+        lines.append("По этим фильтрам ничего нет. Попробуйте изменить фильтры.")
+
+    def row(options, current, build):
+        return [InlineKeyboardButton(text=("✔ " if code == current else "") + label,
+                                     callback_data=build(code)) for code, label in options]
+
+    kb = [
+        row([("a", "Все"), ("c", "📢 Каналы"), ("b", "🤖 Боты")], kind,
+            lambda c: f"s:{ci}:{c}:{mode}:0"),
+        row([("a", "Все"), ("u", "🔨 Аукционы"), ("f", "🏷 Продажа")], mode,
+            lambda c: f"s:{ci}:{kind}:{c}:0"),
+    ]
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="◀", callback_data=f"s:{ci}:{kind}:{mode}:{page - 1}"))
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(text="▶", callback_data=f"s:{ci}:{kind}:{mode}:{page + 1}"))
+        kb.append(nav)
+    kb.append([InlineKeyboardButton(text="↩ Тематики", callback_data="scat")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+async def edit_or_ignore(cb: CallbackQuery, text, kb):
+    try:
+        await cb.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e).lower():
+            log.warning("Поиск: не удалось обновить сообщение: %s", e)
+
+
+@router.callback_query(F.data.startswith("s:"))
+async def search_cb(cb: CallbackQuery):
+    try:
+        _, ci, kind, mode, page = cb.data.split(":")
+        ok = (ci == "a" or (ci.isdigit() and int(ci) < len(CATEGORIES))) \
+            and kind in "acb" and mode in "auf" and page.isdigit()
+    except ValueError:
+        ok = False
+    if not ok:
+        await cb.answer()
+        return
+    text, kb = search_view(ci, kind, mode, int(page))
+    await edit_or_ignore(cb, text, kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data == "scat")
+async def search_back(cb: CallbackQuery):
+    text, kb = category_menu()
+    await edit_or_ignore(cb, text, kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data == "noop")
+async def noop(cb: CallbackQuery):
+    await cb.answer()
+
+
 # ---------------------------------------------------------------- команды админа
 def is_admin(m: Message) -> bool:
     return m.from_user.id in ADMIN_IDS
@@ -721,11 +963,24 @@ async def cmd_lots(m: Message):
 
 @router.message(Command("stats"))
 async def cmd_stats(m: Message):
-    if is_admin(m):
-        s = db.stats()
-        await m.answer(f"Пользователей: {s['users']}\nАктивных лотов: {s['active']}\n"
-                       f"На модерации: {s['pending']}\nПродано: {s['sold']}\n"
-                       f"Без ставок: {s['no_bids']}\nВсего ставок: {s['bids']}")
+    if not is_admin(m):
+        return
+    s = db.stats()
+    now = int(time.time())
+    try:
+        subs = await bot.get_chat_member_count(CHANNEL)
+    except Exception:  # noqa: BLE001
+        subs = "—"
+    await m.answer(
+        f"👥 Подписчиков канала: {subs}\n"
+        f"🤖 Пользователей бота: {s['users']}\n"
+        f"🆕 Новых за 24 часа: {db.users_since(now - 86400)}\n"
+        f"🆕 Новых за 7 дней: {db.users_since(now - 7 * 86400)}\n\n"
+        f"🔨 Активных лотов: {s['active']}\n"
+        f"⏳ На модерации: {s['pending']}\n"
+        f"✅ Продано: {s['sold']}\n"
+        f"⏹ Без ставок/покупателя: {s['no_bids']}\n"
+        f"📈 Всего ставок: {s['bids']}")
 
 
 # ---------------------------------------------------------------- запуск

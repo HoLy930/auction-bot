@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS lots(
     photo_id TEXT,
     verify_code TEXT NOT NULL,
     verified INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'auction',  -- auction | fixed (продажа по цене)
     status TEXT NOT NULL DEFAULT 'draft',
     -- draft | pending | active | sold | no_bids | rejected | cancelled
     channel_msg_id INTEGER,
@@ -73,6 +74,9 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(lots)")}
+        if "mode" not in cols:  # миграция для баз, созданных до появления продажи по цене
+            self.conn.execute("ALTER TABLE lots ADD COLUMN mode TEXT NOT NULL DEFAULT 'auction'")
 
     # ---------- вспомогательное ----------
     def _one(self, sql, args=()):
@@ -106,11 +110,11 @@ class DB:
     def create_lot(self, now, **f) -> int:
         cur = self.conn.execute(
             "INSERT INTO lots(seller_id, kind, ref, title, topic, audience, extra, description, "
-            "start_price, step, duration_h, photo_id, verify_code, created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "start_price, step, duration_h, photo_id, verify_code, mode, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (f["seller_id"], f["kind"], f["ref"], f["title"], f["topic"], f["audience"],
              f.get("extra"), f["description"], f["start_price"], f["step"], f["duration_h"],
-             f.get("photo_id"), f["verify_code"], now),
+             f.get("photo_id"), f["verify_code"], f.get("mode", "auction"), now),
         )
         return cur.lastrowid
 
@@ -158,7 +162,8 @@ class DB:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             lot = self._one("SELECT * FROM lots WHERE id=?", (lot_id,))
-            if not lot or lot["status"] != "active" or lot["end_time"] <= now:
+            if (not lot or lot["status"] != "active" or lot["end_time"] <= now
+                    or lot["mode"] != "auction"):
                 self.conn.execute("ROLLBACK")
                 return {"status": "closed"}
             if lot["seller_id"] == user_id:
@@ -188,6 +193,55 @@ class DB:
     def count_bidders(self, lot_id) -> int:
         return self._one(
             "SELECT COUNT(DISTINCT user_id) AS n FROM bids WHERE lot_id=?", (lot_id,))["n"]
+
+    # ---------- поиск и каталог ----------
+    def search_lots(self, topic=None, kind=None, mode=None, limit=5, offset=0):
+        where, args = ["status='active'"], []
+        if topic:
+            where.append("topic=?")
+            args.append(topic)
+        if kind:
+            where.append("kind=?")
+            args.append(kind)
+        if mode:
+            where.append("mode=?")
+            args.append(mode)
+        w = " AND ".join(where)
+        total = self._one(f"SELECT COUNT(*) AS n FROM lots WHERE {w}", tuple(args))["n"]
+        rows = self._all(f"SELECT * FROM lots WHERE {w} ORDER BY end_time LIMIT ? OFFSET ?",
+                         (*args, limit, offset))
+        return rows, total
+
+    def topic_counts(self):
+        rows = self._all("SELECT topic, COUNT(*) AS n FROM lots WHERE status='active' GROUP BY topic")
+        return {r["topic"]: r["n"] for r in rows}
+
+    # ---------- покупка по фиксированной цене ----------
+    def buy_now(self, lot_id, user_id, now, contact_seconds):
+        """Первый подтвердивший покупку становится покупателем. ok | closed | own."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            lot = self._one("SELECT * FROM lots WHERE id=?", (lot_id,))
+            if (not lot or lot["status"] != "active" or lot["mode"] != "fixed"
+                    or lot["end_time"] <= now):
+                self.conn.execute("ROLLBACK")
+                return {"status": "closed"}
+            if lot["seller_id"] == user_id:
+                self.conn.execute("ROLLBACK")
+                return {"status": "own"}
+            self.conn.execute(
+                "UPDATE lots SET status='sold', winner_id=?, current_bidder=?, "
+                "final_price=start_price, current_price=start_price, followup_at=? WHERE id=?",
+                (user_id, user_id, now + contact_seconds, lot_id))
+            self.conn.execute("INSERT OR IGNORE INTO deals(lot_id) VALUES(?)", (lot_id,))
+            self.conn.execute("COMMIT")
+            return {"status": "ok"}
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def users_since(self, ts) -> int:
+        return self._one("SELECT COUNT(*) AS n FROM users WHERE created_at>=?", (ts,))["n"]
 
     # ---------- завершение торгов ----------
     def due_lots(self, now):
