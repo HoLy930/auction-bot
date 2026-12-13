@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS lots(
     verify_code TEXT NOT NULL,
     verified INTEGER NOT NULL DEFAULT 0,
     mode TEXT NOT NULL DEFAULT 'auction',  -- auction | fixed (продажа по цене)
+    currency TEXT NOT NULL DEFAULT '',     -- ₽ | TON | ⭐ | $ (пусто = валюта по умолчанию)
     status TEXT NOT NULL DEFAULT 'draft',
     -- draft | pending | active | sold | no_bids | rejected | cancelled
     channel_msg_id INTEGER,
@@ -75,8 +76,13 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(lots)")}
-        if "mode" not in cols:  # миграция для баз, созданных до появления продажи по цене
+        # миграции для баз, созданных до появления новых полей
+        if "mode" not in cols:
             self.conn.execute("ALTER TABLE lots ADD COLUMN mode TEXT NOT NULL DEFAULT 'auction'")
+        if "currency" not in cols:
+            self.conn.execute("ALTER TABLE lots ADD COLUMN currency TEXT NOT NULL DEFAULT ''")
+        # lower() в SQLite не понимает кириллицу, поэтому свой вариант для поиска по названию
+        self.conn.create_function("py_lower", 1, lambda v: v.lower() if isinstance(v, str) else v)
 
     # ---------- вспомогательное ----------
     def _one(self, sql, args=()):
@@ -110,11 +116,12 @@ class DB:
     def create_lot(self, now, **f) -> int:
         cur = self.conn.execute(
             "INSERT INTO lots(seller_id, kind, ref, title, topic, audience, extra, description, "
-            "start_price, step, duration_h, photo_id, verify_code, mode, created_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "start_price, step, duration_h, photo_id, verify_code, mode, currency, created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (f["seller_id"], f["kind"], f["ref"], f["title"], f["topic"], f["audience"],
              f.get("extra"), f["description"], f["start_price"], f["step"], f["duration_h"],
-             f.get("photo_id"), f["verify_code"], f.get("mode", "auction"), now),
+             f.get("photo_id"), f["verify_code"], f.get("mode", "auction"),
+             f.get("currency", ""), now),
         )
         return cur.lastrowid
 
@@ -195,8 +202,12 @@ class DB:
             "SELECT COUNT(DISTINCT user_id) AS n FROM bids WHERE lot_id=?", (lot_id,))["n"]
 
     # ---------- поиск и каталог ----------
-    def search_lots(self, topic=None, kind=None, mode=None, limit=5, offset=0):
+    def search_lots(self, topic=None, kind=None, mode=None, limit=5, offset=0, q=None):
         where, args = ["status='active'"], []
+        if q:
+            like = "%" + q.lower().replace("%", "").replace("_", "").strip() + "%"
+            where.append("(py_lower(title) LIKE ? OR py_lower(topic) LIKE ? OR py_lower(ref) LIKE ?)")
+            args += [like, like, like]
         if topic:
             where.append("topic=?")
             args.append(topic)
