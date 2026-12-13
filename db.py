@@ -60,6 +60,17 @@ CREATE TABLE IF NOT EXISTS deals(
     seller_result TEXT,              -- ok | miss
     buyer_result TEXT
 );
+CREATE TABLE IF NOT EXISTS ratings(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lot_id INTEGER NOT NULL,
+    rater_id INTEGER NOT NULL,
+    ratee_id INTEGER NOT NULL,
+    ratee_role TEXT NOT NULL,        -- seller | buyer: в какой роли оценивают
+    score INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(lot_id, rater_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ratings_ratee ON ratings(ratee_id, ratee_role);
 """
 
 LOT_FIELDS = {
@@ -297,6 +308,38 @@ class DB:
         cur = self.conn.execute(
             f"UPDATE deals SET {col}=? WHERE lot_id=? AND {col} IS NULL", (value, lot_id))
         return cur.rowcount == 1
+
+    # ---------- рейтинг ----------
+    def add_rating(self, lot_id, rater_id, ratee_id, ratee_role, score, now) -> bool:
+        """Одна оценка от каждой стороны за сделку. False, если уже оценивали."""
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO ratings(lot_id, rater_id, ratee_id, ratee_role, score, created_at) "
+            "VALUES(?,?,?,?,?,?)", (lot_id, rater_id, ratee_id, ratee_role, score, now))
+        return cur.rowcount == 1
+
+    def user_stats(self, user_id) -> dict:
+        """Успешной считается сделка, которую подтвердили обе стороны."""
+        both_ok = "d.seller_result='ok' AND d.buyer_result='ok'"
+        seller_deals = self._one(
+            f"SELECT COUNT(*) AS n FROM lots l JOIN deals d ON d.lot_id=l.id "
+            f"WHERE l.seller_id=? AND l.status='sold' AND {both_ok}", (user_id,))["n"]
+        buyer_deals = self._one(
+            f"SELECT COUNT(*) AS n FROM lots l JOIN deals d ON d.lot_id=l.id "
+            f"WHERE l.winner_id=? AND l.status='sold' AND {both_ok}", (user_id,))["n"]
+        out = {"seller_deals": seller_deals, "buyer_deals": buyer_deals}
+        for role in ("seller", "buyer"):
+            r = self._one("SELECT AVG(score) AS a, COUNT(*) AS n FROM ratings "
+                          "WHERE ratee_id=? AND ratee_role=?", (user_id, role))
+            out[f"{role}_avg"], out[f"{role}_n"] = r["a"], r["n"]
+        u = self.get_user(user_id)
+        out["strikes"] = u["strikes"] if u else 0
+        return out
+
+    def find_user(self, username):
+        return self._one("SELECT * FROM users WHERE lower(username)=lower(?)", (username.lstrip("@"),))
+
+    def active_lots_of(self, seller_id):
+        return self._all("SELECT * FROM lots WHERE seller_id=? AND status='active'", (seller_id,))
 
     # ---------- статистика ----------
     def stats(self):

@@ -75,9 +75,12 @@ BOT_USERNAME = ""
 
 BTN_NEW, BTN_MY, BTN_RULES = "➕ Создать лот", "📋 Мои лоты", "📜 Правила"
 BTN_SEARCH = "🔍 Поиск"
+BTN_PROFILE = "👤 Профиль"
+MIN_DEALS = 3  # сделок продавца до показа рейтинга в посте
 MENU = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text=BTN_NEW), KeyboardButton(text=BTN_MY)],
-              [KeyboardButton(text=BTN_SEARCH), KeyboardButton(text=BTN_RULES)]],
+              [KeyboardButton(text=BTN_SEARCH), KeyboardButton(text=BTN_PROFILE)],
+              [KeyboardButton(text=BTN_RULES)]],
     resize_keyboard=True,
 )
 
@@ -91,7 +94,9 @@ RULES = (
     "4. Крупные сделки советуем проводить через проверенного гаранта.\n"
     "5. Если сторона пропала, вторая отмечает это в боте, нарушителю ставится отметка.\n"
     "6. Накрутка подписчиков, фейковые ставки и запрещённый контент недопустимы.\n"
-    f"7. Ставка в последние {SNIPE_MIN} мин. продлевает торги на {SNIPE_MIN} мин."
+    f"7. Ставка в последние {SNIPE_MIN} мин. продлевает торги на {SNIPE_MIN} мин.\n"
+    "8. После сделки, подтверждённой обеими сторонами, участники оценивают друг друга от 1 до 5. "
+    "Рейтинг продавца (без имени) показывается в посте лота."
 )
 
 
@@ -151,6 +156,38 @@ def parse_gift_link(text: str):
     return f"https://t.me/nft/{name}" + (f"-{num}" if num else ""), title, topic
 
 
+def seller_badge(uid: int) -> str:
+    s = db.user_stats(uid)
+    n = s["seller_deals"]
+    if n < MIN_DEALS:
+        return "🆕 Продавец: новичок" + (f" · сделок: {n}" if n else "")
+    rate = f"⭐ {s['seller_avg']:.1f}" if s["seller_n"] else "оценок пока нет"
+    return f"🏅 Продавец: {rate} · сделок: {n}"
+
+
+def person_line(uid: int, role: str) -> str:
+    s = db.user_stats(uid)
+    avg, n, deals = s[f"{role}_avg"], s[f"{role}_n"], s[f"{role}_deals"]
+    parts = [f"⭐ {avg:.1f} ({n} оц.)" if n else "оценок нет", f"сделок: {deals}"]
+    if s["strikes"]:
+        parts.append(f"⚠️ жалоб на неявку: {s['strikes']}")
+    return " · ".join(parts)
+
+
+def profile_text(uid: int) -> str:
+    u, s = db.get_user(uid), db.user_stats(uid)
+
+    def avg(a, n):
+        return f"⭐ {a:.1f} (оценок: {n})" if n else "оценок пока нет"
+
+    return "\n".join([
+        f"👤 <b>{esc(username_of(uid))}</b>" + (" · 🚫 заблокирован" if u["banned"] else ""),
+        f"Как продавец: {avg(s['seller_avg'], s['seller_n'])} · сделок: {s['seller_deals']}",
+        f"Как покупатель: {avg(s['buyer_avg'], s['buyer_n'])} · сделок: {s['buyer_deals']}",
+        f"⚠️ Жалоб на неявку: {s['strikes']}",
+        f"📅 В боте с {datetime.fromtimestamp(u['created_at'], TZ).strftime('%d.%m.%Y')}"])
+
+
 def kind_icon(kind: str) -> str:
     return {"channel": "📢", "bot": "🤖", "gift": "🎁"}.get(kind, "📦")
 
@@ -207,6 +244,7 @@ def lot_text(l) -> str:
                   f"👥 {aud}: {esc(l['audience'])}" + (f" | {esc(l['extra'])}" if l["extra"] else "")]
     if l["verified"]:
         lines.append("✅ Владение подтверждено")
+    lines.append(seller_badge(l["seller_id"]))
     lines += [f"🔗 {esc(l['ref'])}", "", f"📝 {esc(l['description'])}", "", "━━━━━━━━━━"]
     st = l["status"]
     if st == "active" and fixed:
@@ -700,7 +738,7 @@ async def submit_lot(cb: CallbackQuery):
         mark = "проверьте вручную: ссылка на подарок и профиль продавца"
     else:
         mark = "подтверждено кодом" if lot["verified"] else f"НЕ подтверждено, код {lot['verify_code']}"
-    await notify_admins(f"🆕 Новый лот на модерации. Продавец: {username_of(lot['seller_id'])}\n"
+    await notify_admins(f"🆕 Новый лот на модерации. Продавец: {username_of(lot['seller_id'])} ({person_line(lot['seller_id'], 'seller')})\n"
                         f"Владение: {mark}\n\n" + lot_text(lot), kb)
 
 
@@ -788,7 +826,7 @@ async def announce_sold(lot):
                            f"https://t.me/{BOT_USERNAME}")
     winner, seller = lot["winner_id"], lot["seller_id"]
     ok = await safe_send(
-        winner, f"{won}\nКонтакт продавца: {username_of(seller)}\n"
+        winner, f"{won}\nКонтакт продавца: {username_of(seller)} ({person_line(seller, 'seller')})\n"
         f"На связь {CONTACT_HOURS} ч., лучше напишите первым.\n"
         "Мы не участвуем в оплате и передаче. Для крупной суммы используйте проверенного гаранта."
         + gift_note(lot))
@@ -796,7 +834,7 @@ async def announce_sold(lot):
                 if lot["kind"] == "gift" else
                 "Передавайте права на канал или бота только после получения оплаты или через гаранта.")
     await safe_send(
-        seller, f"{sold}\nСвяжитесь с ним в течение {CONTACT_HOURS} ч.\n{handover}" + gift_note(lot))
+        seller, f"{sold}\nО покупателе: {person_line(winner, 'buyer')}\nСвяжитесь с ним в течение {CONTACT_HOURS} ч.\n{handover}" + gift_note(lot))
     if not ok:
         await notify_admins(f"⚠️ Покупатель лота №{lot['id']} ({username_of(winner)}) недоступен "
                             "для бота, свяжитесь с ним вручную.")
@@ -843,6 +881,10 @@ async def deal_result(cb: CallbackQuery):
         return
     await cb.message.edit_text("Спасибо, результат записан.")
     await cb.answer()
+    if value == "ok":
+        deal = db.get_deal(lot["id"])
+        if deal and deal["seller_result"] == "ok" and deal["buyer_result"] == "ok":
+            await send_rating_requests(lot)
     if value == "miss":
         strikes = db.add_strike(other)
         if BAN_STRIKES and strikes >= BAN_STRIKES:
@@ -852,6 +894,66 @@ async def deal_result(cb: CallbackQuery):
             f"{username_of(other)} пропал. Отметок у него: {strikes}."
             + (" Автоматически заблокирован." if BAN_STRIKES and strikes >= BAN_STRIKES else "")
             + f"\nРучная блокировка: /ban {other}")
+
+
+async def send_rating_requests(lot):
+    for rater, ratee, what in ((lot["seller_id"], lot["winner_id"], "покупателя"),
+                               (lot["winner_id"], lot["seller_id"], "продавца")):
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="⭐" * n if n < 3 else f"{n}⭐", callback_data=f"rate:{lot['id']}:{n}")
+            for n in (1, 2, 3, 4, 5)]])
+        await safe_send(rater, f"🤝 Сделка по лоту №{lot['id']} подтверждена обеими сторонами.\n"
+                        f"Оцените {what} {username_of(ratee)} от 1 до 5:", kb)
+
+
+async def refresh_seller_posts(seller_id: int):
+    for l in db.active_lots_of(seller_id):
+        await refresh_post(l["id"])
+
+
+@router.callback_query(F.data.startswith("rate:"))
+async def rate_cb(cb: CallbackQuery):
+    try:
+        _, lot_id, score = cb.data.split(":")
+        lot, score = db.get_lot(int(lot_id)), int(score)
+    except ValueError:
+        await cb.answer()
+        return
+    uid = cb.from_user.id
+    deal = db.get_deal(lot["id"]) if lot else None
+    if (not lot or not 1 <= score <= 5 or lot["status"] != "sold"
+            or uid not in (lot["seller_id"], lot["winner_id"])
+            or not deal or deal["seller_result"] != "ok" or deal["buyer_result"] != "ok"):
+        await cb.answer("Оценка недоступна", show_alert=True)
+        return
+    ratee, ratee_role = ((lot["winner_id"], "buyer") if uid == lot["seller_id"]
+                         else (lot["seller_id"], "seller"))
+    if not db.add_rating(lot["id"], uid, ratee, ratee_role, score, int(time.time())):
+        await cb.answer("Вы уже оценили эту сделку.", show_alert=True)
+        return
+    await cb.message.edit_text(f"Спасибо! Ваша оценка: {score} из 5.")
+    await cb.answer()
+    if ratee_role == "seller":
+        await refresh_seller_posts(ratee)
+
+
+@router.message(F.text == BTN_PROFILE)
+@router.message(Command("profile"))
+async def my_profile(m: Message, state: FSMContext):
+    await state.clear()
+    u = m.from_user
+    db.upsert_user(u.id, u.username, u.first_name, int(time.time()))
+    await m.answer(profile_text(u.id) + f"\n\nРейтинг продавца виден в постах лотов после {MIN_DEALS} успешных сделок.")
+
+
+@router.message(Command("user"))
+async def cmd_user(m: Message, command: CommandObject):
+    if not is_admin(m) or not command.args:
+        return
+    arg = command.args.strip()
+    u = db.get_user(int(arg)) if arg.isdigit() else db.find_user(arg)
+    await m.answer(profile_text(u["user_id"]) + f"\nID: <code>{u['user_id']}</code>" if u
+                   else "Пользователь не найден.")
 
 
 async def background():
